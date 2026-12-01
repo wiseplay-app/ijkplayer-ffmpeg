@@ -31,6 +31,10 @@
 #if HAVE_POLL_H
 #include <poll.h>
 #endif
+#if HAVE_PTHREADS
+#include <pthread.h>
+#include <time.h>
+#endif
 
 typedef struct TCPContext {
     const AVClass *class;
@@ -45,6 +49,7 @@ typedef struct TCPContext {
 #if !HAVE_WINSOCK2_H
     int tcp_mss;
 #endif /* !HAVE_WINSOCK2_H */
+    int addrinfo_timeout;
 } TCPContext;
 
 #define OFFSET(x) offsetof(TCPContext, x)
@@ -60,6 +65,7 @@ static const AVOption options[] = {
 #if !HAVE_WINSOCK2_H
     { "tcp_mss",     "Maximum segment size for outgoing TCP packets",          OFFSET(tcp_mss),     AV_OPT_TYPE_INT, { .i64 = -1 },         -1, INT_MAX, .flags = D|E },
 #endif /* !HAVE_WINSOCK2_H */
+    { "addrinfo_timeout", "set timeout (in microseconds) for hostname resolution, -1 for none (resolution stays interruptible)", OFFSET(addrinfo_timeout), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, INT_MAX, .flags = D|E },
     { NULL }
 };
 
@@ -97,6 +103,225 @@ static void customize_fd(void *ctx, int fd)
         }
     }
 #endif /* !HAVE_WINSOCK2_H */
+}
+
+/*
+ * Interruptible hostname resolution.
+ *
+ * getaddrinfo() blocks and ignores the interrupt callback, so a slow or
+ * unresponsive DNS server keeps the caller stuck until the system resolver
+ * gives up (often tens of seconds). In ijkplayer that is the read thread, and
+ * IjkMediaPlayer.release() joins it, which shows up as an ANR.
+ *
+ * The lookup runs on a detached worker thread while the caller polls the
+ * interrupt callback every 100 ms. If the caller is interrupted (or the
+ * optional timeout expires) it returns immediately; the worker finishes on its
+ * own and the last reference frees the request.
+ *
+ * This restores the behaviour of ijk's ijk_tcp_getaddrinfo_nonblock() (dropped
+ * in 97d60e8a951 during the n4.3 merge), without the DNS cache, and with:
+ *  - interruption enabled by default, because HLS/DASH sub-connections do not
+ *    forward custom tcp options;
+ *  - a CLOCK_MONOTONIC condition variable, so wall-clock changes cannot stall
+ *    the polling loop;
+ *  - fallback to a plain getaddrinfo() if the worker cannot be started.
+ */
+#define TCP_ADDRINFO_POLL_US 100000
+
+#if HAVE_PTHREADS
+typedef struct TCPAddrinfoRequest {
+    pthread_mutex_t  mutex;
+    pthread_cond_t   cond;
+    int              refcount;  /* caller + worker, protected by mutex */
+    int              finished;  /* protected by mutex */
+    int              gai_ret;   /* getaddrinfo() return value */
+    char            *hostname;  /* NULL for a passive (listen) lookup */
+    char            *servname;
+    struct addrinfo  hints;
+    struct addrinfo *res;
+} TCPAddrinfoRequest;
+
+static void tcp_addrinfo_request_unref(TCPAddrinfoRequest *req)
+{
+    int last;
+
+    pthread_mutex_lock(&req->mutex);
+    last = --req->refcount == 0;
+    pthread_mutex_unlock(&req->mutex);
+    if (!last)
+        return;
+
+    if (req->res)
+        freeaddrinfo(req->res);
+    av_freep(&req->hostname);
+    av_freep(&req->servname);
+    pthread_cond_destroy(&req->cond);
+    pthread_mutex_destroy(&req->mutex);
+    av_free(req);
+}
+
+static void *tcp_addrinfo_worker(void *arg)
+{
+    TCPAddrinfoRequest *req = arg;
+    struct addrinfo *res = NULL;
+    int ret = getaddrinfo(req->hostname, req->servname, &req->hints, &res);
+
+    pthread_mutex_lock(&req->mutex);
+    req->res      = res;
+    req->gai_ret  = ret;
+    req->finished = 1;
+    pthread_cond_signal(&req->cond);
+    pthread_mutex_unlock(&req->mutex);
+
+    tcp_addrinfo_request_unref(req);
+    return NULL;
+}
+
+static TCPAddrinfoRequest *tcp_addrinfo_request_alloc(const char *hostname,
+                                                      const char *servname,
+                                                      const struct addrinfo *hints)
+{
+    TCPAddrinfoRequest *req = av_mallocz(sizeof(*req));
+    pthread_condattr_t attr;
+    int cond_ret;
+
+    if (!req)
+        return NULL;
+    if (hostname && !(req->hostname = av_strdup(hostname)))
+        goto fail;
+    if (!(req->servname = av_strdup(servname)))
+        goto fail;
+
+    req->hints.ai_flags    = hints->ai_flags;
+    req->hints.ai_family   = hints->ai_family;
+    req->hints.ai_socktype = hints->ai_socktype;
+    req->hints.ai_protocol = hints->ai_protocol;
+
+    if (pthread_mutex_init(&req->mutex, NULL))
+        goto fail;
+    if (pthread_condattr_init(&attr)) {
+        pthread_mutex_destroy(&req->mutex);
+        goto fail;
+    }
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    cond_ret = pthread_cond_init(&req->cond, &attr);
+    pthread_condattr_destroy(&attr);
+    if (cond_ret) {
+        pthread_mutex_destroy(&req->mutex);
+        goto fail;
+    }
+    return req;
+
+fail:
+    av_freep(&req->hostname);
+    av_freep(&req->servname);
+    av_free(req);
+    return NULL;
+}
+#endif /* HAVE_PTHREADS */
+
+static int tcp_log_gai_error(URLContext *h, const char *hostname, int gai_ret)
+{
+    av_log(h, AV_LOG_ERROR, "Failed to resolve hostname %s: %s\n",
+           hostname ? hostname : "", gai_strerror(gai_ret));
+    return AVERROR(EIO);
+}
+
+/**
+ * Resolve hostname/servname like getaddrinfo(), but return early when the
+ * interrupt callback fires or timeout_us (if > 0) expires.
+ *
+ * @return 0 on success (*res must be released with freeaddrinfo()),
+ *         AVERROR_EXIT if interrupted, AVERROR(ETIMEDOUT) on timeout,
+ *         AVERROR(EIO) if resolution failed.
+ */
+static int tcp_resolve(URLContext *h, const char *hostname, const char *servname,
+                       const struct addrinfo *hints, struct addrinfo **res,
+                       int64_t timeout_us)
+{
+    int gai_ret = 0;
+#if HAVE_PTHREADS
+    TCPAddrinfoRequest *req;
+    pthread_t thread;
+    int64_t deadline;
+    int ret;
+
+    if (ff_check_interrupt(&h->interrupt_callback))
+        return AVERROR_EXIT;
+
+    /* Nothing can cut the lookup short: keep the plain blocking call. */
+    if (!h->interrupt_callback.callback && timeout_us <= 0)
+        goto blocking;
+
+    req = tcp_addrinfo_request_alloc(hostname, servname, hints);
+    if (!req)
+        goto blocking;
+
+    req->refcount = 2;
+    if (pthread_create(&thread, NULL, tcp_addrinfo_worker, req)) {
+        req->refcount = 1;
+        tcp_addrinfo_request_unref(req);
+        av_log(h, AV_LOG_WARNING,
+               "Could not start resolver thread, resolving %s synchronously\n",
+               hostname ? hostname : "");
+        goto blocking;
+    }
+    pthread_detach(thread);
+
+    deadline = timeout_us > 0 ? av_gettime_relative() + timeout_us : INT64_MAX;
+
+    pthread_mutex_lock(&req->mutex);
+    for (;;) {
+        struct timespec now_ts, wake_ts;
+        int64_t now_us, wake_us;
+
+        if (req->finished) {
+            gai_ret  = req->gai_ret;
+            *res     = req->res;
+            req->res = NULL;
+            ret      = gai_ret ? 1 : 0;
+            break;
+        }
+
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        now_us = (int64_t)now_ts.tv_sec * 1000000 + now_ts.tv_nsec / 1000;
+        if (now_us >= deadline) {
+            ret = AVERROR(ETIMEDOUT);
+            break;
+        }
+        wake_us = FFMIN(now_us + TCP_ADDRINFO_POLL_US, deadline);
+        wake_ts.tv_sec  = wake_us / 1000000;
+        wake_ts.tv_nsec = (wake_us % 1000000) * 1000;
+        pthread_cond_timedwait(&req->cond, &req->mutex, &wake_ts);
+
+        if (!req->finished && ff_check_interrupt(&h->interrupt_callback)) {
+            ret = AVERROR_EXIT;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&req->mutex);
+    tcp_addrinfo_request_unref(req);
+
+    if (ret == AVERROR_EXIT) {
+        av_log(h, AV_LOG_INFO, "Resolving hostname %s interrupted\n",
+               hostname ? hostname : "");
+        return ret;
+    }
+    if (ret == AVERROR(ETIMEDOUT)) {
+        av_log(h, AV_LOG_ERROR, "Resolving hostname %s timed out after %"PRId64" us\n",
+               hostname ? hostname : "", timeout_us);
+        return ret;
+    }
+    if (ret)
+        return tcp_log_gai_error(h, hostname, gai_ret);
+    return 0;
+
+blocking:
+#endif /* HAVE_PTHREADS */
+    gai_ret = getaddrinfo(hostname, servname, hints, res);
+    if (gai_ret)
+        return tcp_log_gai_error(h, hostname, gai_ret);
+    return 0;
 }
 
 /* return non zero if error */
@@ -145,16 +370,10 @@ static int tcp_open(URLContext *h, const char *uri, int flags)
     snprintf(portstr, sizeof(portstr), "%d", port);
     if (s->listen)
         hints.ai_flags |= AI_PASSIVE;
-    if (!hostname[0])
-        ret = getaddrinfo(NULL, portstr, &hints, &ai);
-    else
-        ret = getaddrinfo(hostname, portstr, &hints, &ai);
-    if (ret) {
-        av_log(h, AV_LOG_ERROR,
-               "Failed to resolve hostname %s: %s\n",
-               hostname, gai_strerror(ret));
-        return AVERROR(EIO);
-    }
+    ret = tcp_resolve(h, hostname[0] ? hostname : NULL, portstr, &hints, &ai,
+                      s->addrinfo_timeout);
+    if (ret < 0)
+        return ret;
 
     cur_ai = ai;
 
